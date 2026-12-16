@@ -1,3 +1,7 @@
 __pycache__/
 *.pyc
 .tidy-log.jsonl
+
+# Local, personal copies
+Timer/Pick up *
+.claude/

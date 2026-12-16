@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Timer</title>
+<!--
+  Countdown to a time of day. Everything is set from the link:
+    ?label=Pick+up+the+kids   heading (default "Timer")
+    &time=15:30               HH:MM. 1–12 shows an AM/PM toggle; 0 or 13–23 is fixed 24-hour time.
+    &prefix=Leave+by          text before the time under the heading (default "At")
+    &done=Time+to+go!         message shown when it hits zero (default "Time's up!")
+  Example: index.html?label=School+run&time=8:15&prefix=Leave+by&done=Go+go+go!
+-->
+<style>
+:root{--bg:#d9ecff;--ink:#10243e;--muted:#4d6584;--track:#b9d6f5;--accent:#ffc93c;--onaccent:#10243e;
+box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0e1b2c;--ink:#f3f7fc;--muted:#9bb0c9;--track:#22364f;--accent:#ffc93c;--onaccent:#10243e}}
+:root[data-theme="dark"]{--bg:#0e1b2c;--ink:#f3f7fc;--muted:#9bb0c9;--track:#22364f;--accent:#ffc93c;--onaccent:#10243e}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font-family:ui-rounded,"SF Pro Rounded","Nunito","Segoe UI",system-ui,sans-serif;display:flex;align-items:center;justify-content:center}
+main{width:100%;max-width:420px;padding:24px;text-align:center}
+h1{font-size:1.6rem;margin:0 0 4px;font-weight:800;letter-spacing:-.01em;overflow-wrap:anywhere}
+.sub{color:var(--muted);margin:0 0 24px;font-size:1rem}
+.dial{position:relative;width:min(80vw,320px);aspect-ratio:1;margin:0 auto 24px}
+svg{width:100%;height:100%;transform:rotate(-90deg)}
+circle{fill:none;stroke-width:14;stroke-linecap:round}
+.track{stroke:var(--track)}
+.bar{stroke:var(--accent);transition:stroke-dashoffset .4s linear}
+.inner{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:0 18%}
+.time{font-size:clamp(2.4rem,13vw,3.4rem);font-weight:800;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.unit{color:var(--muted);font-size:.95rem;margin-top:2px}
+.done .time{font-size:2rem;line-height:1.15;overflow-wrap:anywhere}
+.done .bar{stroke-dashoffset:0!important;animation:pulse 1.2s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.35}}
+@media (prefers-reduced-motion:reduce){.done .bar{animation:none}.bar{transition:none}}
+.toggle{display:inline-flex;background:var(--track);border-radius:999px;padding:4px}
+.toggle[hidden]{display:none}
+.toggle button{font:inherit;font-weight:700;border:0;background:none;color:var(--ink);padding:8px 20px;border-radius:999px;cursor:pointer;min-height:40px}
+.toggle button[aria-pressed="true"]{background:var(--accent);color:var(--onaccent)}
+.toggle button:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+.note{color:var(--muted);font-size:.85rem;margin-top:14px}
+</style>
+</head>
+<body>
+<main id="app">
+  <h1 id="title">Timer</h1>
+  <p class="sub" id="sub"></p>
+  <div class="dial" id="dial">
+    <svg viewBox="0 0 120 120" aria-hidden="true">
+      <circle class="track" cx="60" cy="60" r="52"/>
+      <circle class="bar" id="bar" cx="60" cy="60" r="52" stroke-dasharray="326.7" stroke-dashoffset="0"/>
+    </svg>
+    <div class="inner" role="timer" aria-live="off">
+      <div class="time" id="time">--:--:--</div>
+      <div class="unit" id="unit"></div>
+    </div>
+  </div>
+  <div class="toggle" id="toggle" role="group" aria-label="Choose AM or PM">
+    <button id="am" aria-pressed="true"></button>
+    <button id="pm" aria-pressed="false"></button>
+  </div>
+  <p class="note">Uses your device’s local time.</p>
+</main>
+<script>
+(function(){
+  var C=326.7, WINDOW=12*3600e3, GRACE=10*60e3;
+  var q=new URLSearchParams(location.search);
+  function param(k,d){var v=(q.get(k)||'').trim();return v?v.slice(0,80):d}
+
+  var title=param('label','Timer'), prefix=param('prefix','At'), doneMsg=param('done','Time’s up!');
+  var m=/^(\d{1,2}):(\d{2})$/.exec(param('time','9:00'))||[0,'9','00'];
+  var hour=Math.min(+m[1],23), min=Math.min(+m[2],59);
+  var ambiguous=hour>=1&&hour<=12;        // 1–12: let the user pick AM/PM
+  var hh12=hour%12||12, mm=(min<10?'0':'')+min;
+
+  var key='timer-pm:'+title+'@'+hour+':'+mm, pm=false;
+  if(ambiguous){try{pm=localStorage.getItem(key)==='1'}catch(e){}}
+
+  var $=function(id){return document.getElementById(id)};
+  var dial=$('dial'), bar=$('bar'), time=$('time'), unit=$('unit'), sub=$('sub');
+  document.title=title; $('title').textContent=title;
+  $('am').textContent=hh12+':'+mm+' AM'; $('pm').textContent=hh12+':'+mm+' PM';
+  if(!ambiguous) $('toggle').hidden=true;
+
+  function pad(n){return n<10?'0'+n:''+n}
+  function hours24(){return ambiguous?(hour%12)+(pm?12:0):hour}
+  function label(){
+    if(ambiguous) return hh12+':'+mm+' '+(pm?'PM':'AM');
+    return pad(hour)+':'+mm;
+  }
+  function setToggle(){
+    $('am').setAttribute('aria-pressed',String(!pm));
+    $('pm').setAttribute('aria-pressed',String(pm));
+    sub.textContent=prefix+' '+label();
+  }
+  function target(now){
+    var t=new Date(now); t.setHours(hours24(),min,0,0);
+    if(now.getTime()>t.getTime()+GRACE) t.setDate(t.getDate()+1);
+    return t;
+  }
+  function tick(){
+    var now=new Date(), t=target(now), diff=t.getTime()-now.getTime();
+    if(diff<=0){
+      dial.classList.add('done');
+      time.textContent=doneMsg;
+      unit.textContent='It’s '+label();
+      return;
+    }
+    dial.classList.remove('done');
+    var s=Math.floor(diff/1000), h=Math.floor(s/3600), mi=Math.floor(s%3600/60), sec=s%60;
+    time.textContent=pad(h)+':'+pad(mi)+':'+pad(sec);
+    unit.textContent='until '+label();
+    bar.style.strokeDashoffset=String(C*(1-Math.min(diff,WINDOW)/WINDOW));
+  }
+  function choose(v){
+    pm=v; try{localStorage.setItem(key,v?'1':'0')}catch(e){}
+    setToggle(); tick();
+  }
+  $('am').onclick=function(){choose(false)};
+  $('pm').onclick=function(){choose(true)};
+  setToggle(); tick(); setInterval(tick,250);
+})();
+</script>
+</body>
+</html>
