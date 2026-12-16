@@ -1,0 +1,15 @@
+# Copy to ~/.config/tidy.toml. Every setting is optional.
+
+# source = "~/Downloads"       # folder to sort
+# dest = "~/Downloads"         # where category folders go (default: same as source)
+by_month = true                # Category/2026-12/file.pdf; false gives Category/file.pdf
+duplicates = "move"            # "move" puts repeat copies in Duplicates/; "keep" sorts them normally
+settle_seconds = 5             # ignore files changed this recently (still downloading)
+ignore = ["*.torrent", "Screenshot*"]   # added to the built-in ignores (.part, .crdownload, hidden files)
+
+# Add categories or extend existing ones. A later entry wins for the same extension.
+[categories]
+"Books" = ["epub", "mobi", "azw3"]
+"3D" = ["stl", "3mf", "gcode"]
+
+# replace_default_categories = true   # use only the categories above
