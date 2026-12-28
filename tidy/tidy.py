@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import sys
 import time
 import tomllib
@@ -56,7 +57,8 @@ COMPOUND_EXTS = ("tar.gz", "tar.bz2", "tar.xz", "tar.zst")
 class Config:
     source: Path
     dest: Path
-    categories: dict[str, list[str]] = field(default_factory=lambda: dict(DEFAULT_CATEGORIES))
+    categories: dict[str, list[str]] = field(
+        default_factory=lambda: {k: list(v) for k, v in DEFAULT_CATEGORIES.items()})
     by_month: bool = True
     duplicates: str = "move"  # "move" to Duplicates/, or "keep" (sort normally, just report)
     ignore: list[str] = field(default_factory=lambda: list(DEFAULT_IGNORE))
@@ -65,15 +67,22 @@ class Config:
     @classmethod
     def load(cls, path: Path | None, source: Path | None = None) -> "Config":
         data: dict = {}
-        if path and path.exists():
-            data = tomllib.loads(path.read_text())
-        src = Path(source or data.get("source") or Path.home() / "Downloads").expanduser()
-        cfg = cls(source=src, dest=Path(data.get("dest") or src).expanduser())
-        if "categories" in data:
-            if data.get("replace_default_categories"):
-                cfg.categories = {}
-            for name, exts in data["categories"].items():
-                cfg.categories[name] = [e.lower().lstrip(".") for e in exts]
+        if path and path.is_file():
+            with path.open("rb") as f:  # TOML is always UTF-8; tomllib reads bytes
+                data = tomllib.load(f)
+        # Absolute, normalised paths: index comparisons and the undo log depend on it.
+        src = Path(source or data.get("source") or Path.home() / "Downloads").expanduser().resolve()
+        dest = Path(data.get("dest") or src).expanduser().resolve()
+        cfg = cls(source=src, dest=dest)
+        if data.get("replace_default_categories"):
+            cfg.categories = {}
+        for name, exts in data.get("categories", {}).items():
+            exts = [e.lower().lstrip(".") for e in exts]
+            # An extension the user assigns belongs to that category only, whichever
+            # default category had it before.
+            for other in cfg.categories.values():
+                other[:] = [e for e in other if e not in exts]
+            cfg.categories[name] = cfg.categories.get(name, []) + exts
         cfg.by_month = data.get("by_month", cfg.by_month)
         cfg.duplicates = data.get("duplicates", cfg.duplicates)
         if cfg.duplicates not in ("move", "keep"):
@@ -83,7 +92,7 @@ class Config:
         return cfg
 
     def ext_map(self) -> dict[str, str]:
-        # Later categories win, so user config overrides the defaults.
+        # Each extension is in one category (load() enforces this for user config).
         return {ext: name for name, exts in self.categories.items() for ext in exts}
 
 
@@ -147,10 +156,13 @@ class HashIndex:
             # Files sitting loose in the source folder are the ones being sorted,
             # not the "already have it" set.
             if p.is_file() and not p.is_symlink() and p.parent != unsorted and p.name != LOG_NAME:
-                self.add(p)
+                try:
+                    self.add(p)
+                except FileNotFoundError:
+                    pass  # removed while we were scanning
 
-    def add(self, p: Path, digest: str | None = None) -> None:
-        self.by_size.setdefault(p.stat().st_size, []).append(p)
+    def add(self, p: Path, digest: str | None = None, size: int | None = None) -> None:
+        self.by_size.setdefault(p.stat().st_size if size is None else size, []).append(p)
         if digest:
             self.hashes[p] = digest
 
@@ -166,8 +178,11 @@ class HashIndex:
             return None, None
         digest = file_hash(p)
         for c in candidates:
-            if self._hash(c) == digest:
-                return c, digest
+            try:
+                if self._hash(c) == digest:
+                    return c, digest
+            except FileNotFoundError:
+                continue
         return None, digest
 
 
@@ -187,17 +202,31 @@ def plan(cfg: Config, now: float | None = None) -> list[Move]:
     moves: list[Move] = []
     taken: set[Path] = set()
 
-    files = [p for p in cfg.source.iterdir()
-             if p.is_file() and not p.is_symlink() and p.name != LOG_NAME]
-    # Oldest first, so between two new copies the original is kept and the later one is the duplicate.
-    for p in sorted(files, key=lambda p: (p.stat().st_mtime, p.name)):
+    files: list[tuple[Path, os.stat_result]] = []
+    for p in cfg.source.iterdir():
+        if p.is_symlink() or p.name == LOG_NAME:
+            continue
         if any(fnmatch.fnmatch(p.name.lower(), pat.lower()) for pat in cfg.ignore):
             continue
-        st = p.stat()
+        try:
+            st = p.stat()
+        except FileNotFoundError:
+            continue  # vanished between listing and now (e.g. browser renamed a .part)
+        if stat.S_ISREG(st.st_mode):
+            files.append((p, st))
+
+    # Oldest first, so between two new copies the original is kept and the later one is the duplicate.
+    for p, listed_st in sorted(files, key=lambda f: (f[1].st_mtime, f[0].name)):
+        try:
+            st = p.stat()  # fresh look: it may have been written to since it was listed
+        except FileNotFoundError:
+            continue
         if now - st.st_mtime < cfg.settle_seconds:
             continue  # probably still being written
-
-        existing, digest = index.find(p)
+        try:
+            existing, digest = index.find(p)
+        except FileNotFoundError:
+            continue
         if existing and cfg.duplicates == "move":
             dst = free_name(cfg.dest / DUPLICATES_DIR / p.name, taken)
             reason = f"duplicate of {rel(existing, cfg)}"
@@ -210,7 +239,7 @@ def plan(cfg: Config, now: float | None = None) -> list[Move]:
             dst = free_name(folder / p.name, taken)
             reason = category + (f" (duplicate of {rel(existing, cfg)})" if existing else "")
             # Remember it, so an identical file later in this same run is caught.
-            index.add(p, digest)
+            index.add(p, digest, st.st_size)
         taken.add(dst)
         moves.append(Move(p, dst, reason))
     return moves
@@ -277,13 +306,19 @@ def cmd_dupes(root: Path) -> None:
     by_size: dict[int, list[Path]] = {}
     for p in root.rglob("*"):
         if p.is_file() and not p.is_symlink() and p.name != LOG_NAME:
-            by_size.setdefault(p.stat().st_size, []).append(p)
+            try:
+                by_size.setdefault(p.stat().st_size, []).append(p)
+            except FileNotFoundError:
+                pass
     groups: dict[str, list[Path]] = {}
     for size, paths in by_size.items():
         if len(paths) < 2 or size == 0:
             continue
         for p in paths:
-            groups.setdefault(file_hash(p), []).append(p)
+            try:
+                groups.setdefault(file_hash(p), []).append(p)
+            except FileNotFoundError:
+                pass
     groups = {h: ps for h, ps in groups.items() if len(ps) > 1}
     if not groups:
         print("No duplicates found.")
@@ -309,10 +344,14 @@ def cmd_undo(cfg: Config) -> None:
         return
     run = entries[-1]["run"]
     last = [e for e in entries if e["run"] == run]
-    restored, skipped = 0, []
+    restored, conflicts, gone = 0, [], []
     for e in reversed(last):
         src, dst = Path(e["src"]), Path(e["dst"])
-        if dst.exists() and not src.exists():
+        if not dst.exists():
+            gone.append(e)  # deleted or moved away since: nothing to restore
+        elif src.exists():
+            conflicts.append(e)  # something new sits at the original path
+        else:
             src.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(dst), str(src))
             restored += 1
@@ -320,13 +359,16 @@ def cmd_undo(cfg: Config) -> None:
             for d in (dst.parent, dst.parent.parent):
                 if d != cfg.dest and d.is_dir() and not any(d.iterdir()):
                     d.rmdir()
-        else:
-            skipped.append(e)
-    keep = [e for e in entries if e["run"] != run]
+    # Keep only conflicts, so a later undo can retry them once the way is clear.
+    # Records for files that no longer exist are dropped, so undo can move on to older runs.
+    keep = [e for e in entries if e["run"] != run or e in conflicts]
     log.write_text("".join(json.dumps(e) + "\n" for e in keep))
     print(f"Restored {restored} file(s) from run {run}.")
-    for e in skipped:
-        print(f"  skipped {Path(e['dst']).name}: moved or replaced since")
+    for e in gone:
+        print(f"  can't restore {Path(e['src']).name}: no longer at {e['dst']} (dropped from the log)")
+    for e in conflicts:
+        print(f"  skipped {Path(e['src']).name}: another file is now at {e['src']} "
+              "(kept in the log; move that file and run undo again)")
 
 
 def main(argv: list[str] | None = None) -> None:

@@ -97,7 +97,12 @@ circle{fill:none;stroke-width:14;stroke-linecap:round}
   }
   function target(now){
     var t=new Date(now); t.setHours(hours24(),min,0,0);
-    if(now.getTime()>t.getTime()+GRACE) t.setDate(t.getDate()+1);
+    if(now.getTime()>t.getTime()+GRACE){
+      // Move to tomorrow, then set the time again: if today's time fell in a
+      // daylight-saving gap (e.g. 2:30 on spring-forward day became 3:30),
+      // tomorrow should still be 2:30, not the shifted time.
+      t.setDate(t.getDate()+1); t.setHours(hours24(),min,0,0);
+    }
     return t;
   }
   function tick(){

@@ -137,5 +137,115 @@ class TidyTest(unittest.TestCase):
         self.assertIn("1 group(s), 2.0 KB reclaimable", out)
 
 
+    def test_user_category_overrides_default_and_extends(self):
+        conf = self.dl / "tidy.toml"
+        conf.write_text('[categories]\nImages = ["pdf"]\nDocuments = ["org"]\n', encoding="utf-8")
+        cfg = tidy.Config.load(conf, self.dl)
+        m = cfg.ext_map()
+        self.assertEqual(m["pdf"], "Images")       # override beats the built-in Documents
+        self.assertEqual(m["org"], "Documents")    # extending keeps the built-ins
+        self.assertEqual(m["docx"], "Documents")
+        self.assertIn("pdf", tidy.DEFAULT_CATEGORIES["Documents"])  # defaults not mutated
+
+    def test_replace_default_categories(self):
+        conf = self.dl / "tidy.toml"
+        conf.write_text('replace_default_categories = true\n[categories]\nStuff = ["pdf"]\n', encoding="utf-8")
+        cfg = tidy.Config.load(conf, self.dl)
+        self.assertEqual(cfg.ext_map(), {"pdf": "Stuff"})
+
+    def test_example_config_loads_with_every_option_uncommented(self):
+        example = Path(tidy.__file__).with_name("tidy.example.toml").read_text(encoding="utf-8")
+        uncommented = "\n".join(l[2:] if l.startswith("# ") and "=" in l.split("#")[1] else l
+                                 for l in example.splitlines())
+        conf = self.dl / "tidy.toml"
+        conf.write_text(uncommented, encoding="utf-8")
+        cfg = tidy.Config.load(conf, self.dl)
+        self.assertEqual(cfg.ext_map()["epub"], "Books")
+        self.assertNotIn("Documents", cfg.categories)  # replace_default_categories took effect
+
+    def test_config_is_read_as_utf8(self):
+        conf = self.dl / "tidy.toml"
+        conf.write_bytes('[categories]\n"Fotos ünd Bilder" = ["raw"]\n'.encode("utf-8"))
+        self.assertEqual(tidy.Config.load(conf, self.dl).ext_map()["raw"], "Fotos ünd Bilder")
+
+    def test_relative_source_is_resolved(self):
+        touch(self.dl / "Documents" / self.month / "keep.pdf", b"already sorted")
+        touch(self.dl / "new.pdf", b"different")
+        cwd = os.getcwd()
+        try:
+            os.chdir(self.dl.parent)
+            cfg = tidy.Config.load(None, Path(self.dl.name))
+        finally:
+            os.chdir(cwd)
+        self.assertTrue(cfg.source.is_absolute())
+        moves = tidy.plan(cfg)
+        self.assertEqual([m.reason for m in moves], ["Documents"])  # not a false duplicate
+
+    def test_undo_keeps_records_it_could_not_restore(self):
+        touch(self.dl / "a.pdf", b"a")
+        touch(self.dl / "b.pdf", b"b")
+        self.sort()
+        touch(self.dl / "a.pdf", b"new file in the way")
+        out = quiet(tidy.cmd_undo, self.cfg)
+        self.assertIn("Restored 1", out)
+        (self.dl / "a.pdf").unlink()
+        out = quiet(tidy.cmd_undo, self.cfg)
+        self.assertIn("Restored 1", out)
+        self.assertEqual((self.dl / "a.pdf").read_bytes(), b"a")
+
+    def test_file_vanishing_during_planning_is_skipped(self):
+        touch(self.dl / "stays.pdf", b"1")
+        gone = touch(self.dl / "gone.pdf", b"2")
+        real_stat, real_iterdir = Path.stat, Path.iterdir
+        listed = {"yes": False}
+
+        def iterdir(path):
+            items = list(real_iterdir(path))
+            listed["yes"] = listed["yes"] or path == self.dl
+            return iter(items)
+
+        def stat(path, *a, **kw):
+            result = real_stat(path, *a, **kw)
+            if listed["yes"] and path == gone and os.path.lexists(gone):
+                gone.unlink()  # listed and looked at once, then gone before the next look
+            return result
+
+        Path.stat, Path.iterdir = stat, iterdir
+        try:
+            moves = tidy.plan(self.cfg)
+        finally:
+            Path.stat, Path.iterdir = real_stat, real_iterdir
+        self.assertEqual([m.src.name for m in moves], ["stays.pdf"])
+
+
+    def test_undo_drops_records_for_deleted_files_and_moves_on(self):
+        touch(self.dl / "older.pdf", b"o")
+        self.sort()
+        touch(self.dl / "newer.pdf", b"n")
+        self.sort()
+        (self.dl / "Documents" / self.month / "newer.pdf").unlink()  # user deleted it
+        out = quiet(tidy.cmd_undo, self.cfg)
+        self.assertIn("can't restore newer.pdf", out)
+        quiet(tidy.cmd_undo, self.cfg)  # must reach the older run, not get stuck
+        self.assertTrue((self.dl / "older.pdf").exists())
+
+    def test_settle_check_uses_fresh_mtime(self):
+        f = touch(self.dl / "growing.pdf", b"1")
+        real_iterdir = Path.iterdir
+
+        def iterdir(path):
+            items = list(real_iterdir(path))
+            if path == self.dl:
+                os.utime(f)  # written to again right after being listed
+            return iter(items)
+
+        Path.iterdir = iterdir
+        try:
+            moves = tidy.plan(self.cfg)
+        finally:
+            Path.iterdir = real_iterdir
+        self.assertEqual(moves, [])
+
+
 if __name__ == "__main__":
     unittest.main()

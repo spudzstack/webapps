@@ -7,9 +7,10 @@ duplicates = "move"            # "move" puts repeat copies in Duplicates/; "keep
 settle_seconds = 5             # ignore files changed this recently (still downloading)
 ignore = ["*.torrent", "Screenshot*"]   # added to the built-in ignores (.part, .crdownload, hidden files)
 
-# Add categories or extend existing ones. A later entry wins for the same extension.
+# replace_default_categories = true   # use only the categories below (must stay above [categories])
+
+# Add categories or extend existing ones. Listing an extension here moves it out of
+# whichever built-in category had it (epub moves from Documents to Books).
 [categories]
 "Books" = ["epub", "mobi", "azw3"]
 "3D" = ["stl", "3mf", "gcode"]
-
-# replace_default_categories = true   # use only the categories above
